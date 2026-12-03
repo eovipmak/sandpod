@@ -22,9 +22,21 @@ không re-implement policy. Chỉ còn một server: `app.py` (FastAPI).
 * `POST /v1/customers` hỗ trợ `Idempotency-Key` (32 ký tự hex thường) khi đặt
   `SANDPOD_PROVISION_DB` trỏ tới file SQLite bền vững. Đọc kết quả qua
   `GET /v1/provision-operations/{operationId}`. Gửi lại cùng key và tham số
-  giữ nguyên job khi đã có kết quả hoặc job còn chạy. Nếu daemon dừng trước
-  khi lưu kết quả, API chỉ báo `unknown` và giữ chỗ để đối soát. Lỗi từ chối
-  do quá tải trước khi tạo job không giữ key. Ledger không lưu stdout/stderr.
+  giữ nguyên job khi đã có kết quả hoặc job còn chạy. Với CLI cùng phiên bản
+  và `SANDPOD_RESUMABLE_PROVISION=1`, yêu cầu mới điền đủ service user, hai cổng
+  và image dùng dấu sở hữu bền vững. Nếu API hoặc CLI dừng giữa chừng, status
+  chuyển sang `retryable` sau khi tiến trình đang chạy nhả khóa. Gửi lại cùng
+  key và tham số để nhận job ID mới. Xung đột quyền sở hữu cho kết quả cuối
+  `conflict`. Các yêu cầu cũ thiếu dấu sở hữu giữ hành vi `unknown` khi không
+  xác minh được kết quả. Lỗi quá tải trước khi tạo job không giữ key. Ledger
+  không lưu stdout/stderr.
+* Unit cấp phát thật chạy API có xác thực trên loopback. Unit cho `useradd`
+  ghi cơ sở dữ liệu tài khoản trong `/etc`, cho CLI tạo home trong `/home`,
+  và cho Podman rootless ghi dữ liệu tạm và runtime trong `/var/tmp` và
+  `/run/user`. `newuidmap` và `newgidmap` cần được chạy setuid khi chuyển sang
+  user của customer. Sau mỗi lần Uvicorn giảm tải theo ngưỡng request hoặc
+  tiến trình dừng, systemd tự khởi động lại. Unit lab tổng hợp vẫn dùng sandbox
+  riêng và không được cấp các quyền ghi host này.
 * `POST /v1/customers/{id}/sites` và `PATCH /v1/customers/{id}/sites/{domain}`
   nhận `Idempotency-Key` với cùng định dạng và dùng chung cấu hình SQLite.
   `GET /v1/site-operations/{operationId}` trả `pending` hoặc `done`.
@@ -63,9 +75,11 @@ cp /opt/sandpod/repo/modules/panel-api/sandpod-panel-api.service /etc/systemd/sy
 systemctl daemon-reload && systemctl start sandpod-panel-api.service
 ```
 
-Service chạy as root, listen loopback-only `127.0.0.1:8741`, hardening
-`ProtectSystem=strict + PrivateTmp=yes + NoNewPrivileges=yes`, `ExecStartPre`
-từ chối boot khi token thiếu/không `0600` (`SANDPOD_REQUIRE_AUTH=1`).
+Unit chạy root, nghe loopback `127.0.0.1:8741` và từ chối khởi động khi token
+thiếu hoặc không có mode `0600`. `ProtectSystem=strict` giữ phần hệ thống
+ngoài các đường dẫn cấp phát ở chế độ chỉ đọc. Lệnh chạy dưới UID customer
+vào mount namespace của host trước khi hạ quyền, để dùng đúng user manager
+và kho Podman rootless. Lệnh trực tiếp ngoài unit giữ namespace hiện tại.
 Unit đặt ledger cấp phát tại `/var/lib/sandpod-panel-api/provision.sqlite3`.
 Giữ file này qua các lần nâng cấp để bảo toàn lịch sử khóa cấp phát.
 

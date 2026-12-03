@@ -37,7 +37,7 @@ paths:
         '500': { $ref: '#/components/responses/RegistryReadFail' }
     post:
       summary: Provision customer (async, wraps sandpodctl provision-customer)
-      description: With Idempotency-Key, records the operation before dispatch. Repeating the same effective request with the same key replays the original job. A preview never creates a record.
+      description: With Idempotency-Key, records the operation before dispatch. The same effective request replays an existing job, or starts a new attempt for a retryable operation using the same key. Resumable operations require a configured resumable backend and an explicit service user, both ports and image. A preview never creates a record.
       parameters:
         - { name: dry_run, in: query, required: false, schema: { type: boolean, default: false } }
         - { name: Idempotency-Key, in: header, required: false, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }
@@ -48,7 +48,7 @@ paths:
             schema: { $ref: '#/components/schemas/ProvisionRequest' }
       responses:
         '202':
-          description: queued or replay of an existing keyed job
+          description: queued, resumed or replay of an existing keyed job
           content:
             application/json:
               schema:
@@ -58,7 +58,7 @@ paths:
         '400': { $ref: '#/components/responses/BadArgs' }
         '409': { description: 'instance busy, global job cap reached, allocation collision, mismatched key reuse, or unknown outcome' }
         '413': { description: 'body over 1 MiB' }
-        '503': { description: 'durable operation ledger unavailable for a keyed request' }
+        '503': { description: 'durable operation ledger or resumable backend unavailable for a keyed request' }
   /provision-operations/{operationId}:
     get:
       summary: Read a durable provisioning outcome without job output
@@ -404,7 +404,10 @@ components:
       type: object
       required: [status, jobId]
       properties:
-        status: { type: string, enum: [pending, done, failed, unknown] }
+        status:
+          type: string
+          enum: [pending, done, failed, unknown, retryable, conflict]
+          description: Retryable means the same effective request and Idempotency-Key can start a new attempt. Conflict is a terminal refusal to take over resources. Unknown means the record predates safe resumption.
         jobId: { type: string, nullable: true, pattern: '^[0-9a-f]{12}$' }
     Ok:
       type: object

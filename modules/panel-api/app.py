@@ -9,6 +9,7 @@ Debug helpers:
                   every mutating endpoint; panel devs don't need root data).
   X-Request-ID -> echoed back + in JSON error; logged with method/path/exit.
 """
+from contextlib import nullcontext
 import hashlib
 import json
 import logging
@@ -453,52 +454,80 @@ def validate_provision_key(key: str):
         raise HTTPException(status_code=400, detail={"error": "invalid provision operation key"})
 
 
-def provision_outcome(ledger: ProvisionLedger, key: str, operation: Operation) -> str:
-    if operation.status != "pending":
-        return operation.status
-    job = jobs.get(operation.job_id)
-    if job and job["status"] in ("queued", "running"):
-        return "pending"
-    # The worker may have committed the result between the ledger read and this
-    # job lookup. Re-read before declaring that durable completion is unavailable.
-    latest = ledger.get(key)
-    if latest is not None and latest.status != "pending":
-        return latest.status
-    return "unknown"
+def provision_outcome(ledger: ProvisionLedger, key: str, operation: Operation) -> tuple[Operation, str]:
+    if operation.status == "pending":
+        job = None if operation.interrupted else jobs.get(operation.job_id)
+        if job and job["status"] in ("queued", "running"):
+            return operation, "pending"
+        # Completion or a restart may have raced this status read.
+        operation = ledger.get(key) or operation
+    if operation.resumable:
+        if operation.status == "pending" and ledger.is_executing(operation.instance):
+            return operation, "pending"
+        return operation, {"pending": "retryable", "unknown": "retryable", "failed": "conflict"}.get(
+            operation.status, operation.status,
+        )
+    return operation, "unknown" if operation.status == "pending" else operation.status
 
 
 def keyed_provision(key: str, req: ProvisionRequest, args: list[str]) -> Job:
     validate_provision_key(key)
     ledger = provision_ledger()
-    # The backend argv normalizes JSON field order and omitted/null values.
-    # Store its digest to compare replays without retaining the full request.
-    request_hash = hashlib.sha256(json.dumps(args, separators=(",", ":")).encode()).hexdigest()
+    enabled = os.environ.get("SANDPOD_RESUMABLE_PROVISION") == "1"
     try:
         with PROVISION_LOCK:
             operation = ledger.get(key)
+            resumable = operation.resumable if operation is not None else enabled and all(
+                (req.serviceUser, req.webPort, req.sshPort, req.image),
+            )
+            if resumable:
+                registry = os.path.abspath(os.environ.get("SANDPOD_REGISTRY", REGISTRY))
+                args = args + ["--operation-key", key, "--registry", registry]
+            # Keep legacy digests unchanged and bind resumable requests to the
+            # same host registry as well as their normalized request fields.
+            request_hash = hashlib.sha256(json.dumps(args, separators=(",", ":")).encode()).hexdigest()
             if operation is not None:
                 if operation.request_hash != request_hash:
                     raise HTTPException(status_code=409, detail={"error": "provision operation key already used"})
-                status = provision_outcome(ledger, key, operation)
+                operation, status = provision_outcome(ledger, key, operation)
                 if status == "unknown":
                     raise HTTPException(status_code=409, detail={"error": "provision operation outcome unknown"})
-                return Job(jobId=operation.job_id, status="queued" if status == "pending" else status)
+                if status != "retryable":
+                    # Job responses retain the existing queued/done/failed
+                    # vocabulary; the durable lookup exposes the conflict.
+                    return Job(jobId=operation.job_id, status={"pending": "queued", "conflict": "failed"}.get(
+                        status, status,
+                    ))
+                if not enabled:
+                    raise HTTPException(status_code=503, detail={"error": "resumable provisioning disabled"})
 
             job_id = uuid.uuid4().hex[:12]
             acquire_or_409(req.instance, f"instance {req.instance} busy (job running)")
             try:
-                ports = {port for port in (req.webPort, req.sshPort) if port is not None}
-                if any(customer["instance"] == req.instance or ports.intersection(
-                       (customer["webPort"], customer["sshPort"])) for customer in get_customers(strict=True)):
-                    raise HTTPException(status_code=409, detail={"error": "provision instance or port already allocated"})
-                if not ledger.claim(key, request_hash, req.instance, req.webPort, req.sshPort, job_id):
-                    raise HTTPException(status_code=409, detail={"error": "provision instance or port already reserved"})
+                with ledger.execution_lock(req.instance) if resumable else nullcontext() as lock:
+                    if operation is None:
+                        ports = {port for port in (req.webPort, req.sshPort) if port is not None}
+                        if any(customer["instance"] == req.instance
+                               or (resumable and customer["serviceUser"] == req.serviceUser)
+                               or ports.intersection((customer["webPort"], customer["sshPort"]))
+                               for customer in get_customers(strict=True)):
+                            raise HTTPException(status_code=409, detail={"error": "provision resources already allocated"})
+                        reserved = ledger.claim(key, request_hash, req.instance, req.webPort, req.sshPort, job_id,
+                                                service_user=req.serviceUser if resumable else None, resumable=resumable)
+                    else:
+                        # The CLI validates its durable host ownership before
+                        # resuming. Inventory may already include that partial allocation.
+                        reserved = ledger.requeue(key, operation.job_id, job_id)
+                    if not reserved:
+                        raise HTTPException(status_code=409, detail={"error": "provision resources already reserved"})
+                    jobs.submit("provision", "provision", args, instance=req.instance, job_id=job_id, lock_fd=lock,
+                                on_finish=lambda code: ledger.finish(key, job_id, code, resumable=resumable))
             except Exception:
                 jobs.release(req.instance)
                 raise
-            jobs.submit("provision", "provision", args, instance=req.instance, job_id=job_id,
-                        on_finish=lambda code: ledger.finish(key, job_id, code))
             return Job(jobId=job_id, status="queued")
+    except BlockingIOError:
+        raise HTTPException(status_code=409, detail={"error": "provision backend remains active"}) from None
     except (OSError, sqlite3.Error):
         log.error("Provision operation ledger unavailable")
         raise HTTPException(status_code=503, detail={"error": "provision operation ledger unavailable"}) from None
@@ -536,7 +565,8 @@ def get_provision_operation(operationId: str):
         with PROVISION_LOCK:
             operation = ledger.get(operationId)
             if operation is not None:
-                return {"status": provision_outcome(ledger, operationId, operation), "jobId": operation.job_id}
+                operation, status = provision_outcome(ledger, operationId, operation)
+                return {"status": status, "jobId": operation.job_id}
     except (OSError, sqlite3.Error):
         log.error("Provision operation ledger unavailable")
         raise HTTPException(status_code=503, detail={"error": "provision operation ledger unavailable"}) from None

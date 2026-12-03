@@ -30,13 +30,15 @@ func Provision(args []string) int {
 	hardInodes, softInodes := "0", "0"
 	registry := "/etc/sandpod/customers.tsv"
 	cpus, memory, ioWeight := "1.0", "1g", "100"
+	operationKey := ""
+	keySupplied, imageSupplied := false, false
 	skipStart, force := false, false
 	rest := args[1:]
 	for i := 0; i < len(rest); i++ {
 		switch rest[i] {
 		case "--service-user", "--web-port", "--ssh-port", "--ssh-key", "--image", "--image-tar",
 			"--image-source-user", "--quota-gb", "--hard-inodes", "--soft-inodes", "--registry",
-			"--cpus", "--memory", "--io-weight":
+			"--cpus", "--memory", "--io-weight", "--operation-key":
 			if i+1 >= len(rest) {
 				fmt.Fprintf(os.Stderr, "Missing value for %s.\n", rest[i])
 				return 2
@@ -53,6 +55,7 @@ func Provision(args []string) int {
 				sshKey = v
 			case "--image":
 				image = v
+				imageSupplied = true
 			case "--image-tar":
 				imageTar = v
 			case "--image-source-user":
@@ -71,6 +74,9 @@ func Provision(args []string) int {
 				memory = v
 			case "--io-weight":
 				ioWeight = v
+			case "--operation-key":
+				operationKey = v
+				keySupplied = true
 			}
 			i++
 		case "--skip-image-transfer":
@@ -89,6 +95,11 @@ func Provision(args []string) int {
 	}
 	if code := platform.MustRoot(); code != -1 {
 		return code
+	}
+	if keySupplied && (!validOperationKey.MatchString(operationKey) || svc == "" || webPort == "" || sshPort == "" ||
+		!imageSupplied || !validKeyedPort(webPort) || !validKeyedPort(sshPort) || webPort == sshPort || force || skipStart || sshKey != "") {
+		fmt.Fprintln(os.Stderr, "Keyed provisioning requires a 32-digit lowercase hexadecimal operation key, explicit service user, distinct ports and image. It starts the customer without force or SSH key changes.")
+		return 2
 	}
 	if svc == "" {
 		svc = "svc-c" + inst
@@ -149,6 +160,28 @@ func Provision(args []string) int {
 			fmt.Fprintf(os.Stderr, "Missing template: %s\n", p)
 			return 1
 		}
+	}
+	if keySupplied {
+		return runKeyedProvision(operationKey, registry, provisionIdentity{
+			Instance: inst, User: svc, Web: webPort, SSH: sshPort, Image: image,
+			CPUs: cpus, Memory: memory, IOWeight: ioWeight, Quota: quotaGB,
+			HardInodes: hardInodes, SoftInodes: softInodes,
+		}, provisionAssets{
+			Template: templateSrc, Nginx: nginxSrc, Index: indexSrc, Pilot: pilotPHP,
+			ImageTar: imageTar, ImageSourceUser: imageSourceUser, SkipTransfer: skipTransfer,
+			CPUPercent: cpuPct, MemoryHigh: memHigh, MemorySystemd: memSys,
+		})
+	}
+	legacyState, err := openProvisionState(registry, false)
+	if err != nil {
+		return provisionError(err)
+	}
+	if legacyState != nil {
+		defer legacyState.close()
+		registry = legacyState.registry
+	}
+	runAs := func(home string, uid int, name string, args ...string) error {
+		return platform.RunCmd(legacyState.inherit(platform.AsUser(svc, home, uid, name, args...)))
 	}
 
 	// Existing ports from registry + live drop-in.
@@ -215,6 +248,11 @@ func Provision(args []string) int {
 		fmt.Fprintln(os.Stderr, "Web and SSH ports must differ.")
 		return 2
 	}
+	if legacyState != nil {
+		if err := legacyState.checkClaims("", provisionIdentity{Instance: inst, User: svc, Web: webPort, SSH: sshPort}); err != nil {
+			return provisionError(err)
+		}
+	}
 	if !force {
 		if portInUse(webPort) {
 			fmt.Fprintf(os.Stderr, "Web port %s is in use. Pass --force to override.\n", webPort)
@@ -237,7 +275,7 @@ func Provision(args []string) int {
 
 	// 1. Service account.
 	if _, _, err := platform.LookupAccount(svc); err != nil {
-		if err := platform.Run("useradd", "--create-home", "--shell", "/sbin/nologin", svc); err != nil {
+		if err := platform.RunCmd(legacyState.inherit(exec.Command("useradd", "--create-home", "--shell", "/sbin/nologin", svc))); err != nil {
 			fmt.Fprintf(os.Stderr, "useradd failed: %v\n", err)
 			return 1
 		}
@@ -332,12 +370,12 @@ IOWeight=%s
 	if !skipTransfer {
 		ensureImage(svc, home, uid, image, imageTar, imageSourceUser, registry)
 	}
-	if err := platform.RunAsUser(svc, home, uid, "systemctl", "--user", "daemon-reload"); err != nil {
+	if err := runAs(home, uid, "systemctl", "--user", "daemon-reload"); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	if !skipStart {
-		if err := platform.RunAsUser(svc, home, uid, "systemctl", "--user", "restart", "customer@"+inst+".service"); err != nil {
+		if err := runAs(home, uid, "systemctl", "--user", "restart", "customer@"+inst+".service"); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1
 		}
@@ -404,8 +442,8 @@ IOWeight=%s
 		_ = platform.Chown(filepath.Join(dropinDir, "10-instance.conf"), svc, svc)
 		if oldW+oldS != webPort+sshPort && !skipStart {
 			fmt.Fprintf(os.Stderr, "Ports bumped under lock (%s/%s -> %s/%s); restarting unit ...\n", orDash(oldW), orDash(oldS), webPort, sshPort)
-			_ = platform.RunAsUser(svc, home, uid, "systemctl", "--user", "daemon-reload")
-			_ = platform.RunAsUser(svc, home, uid, "systemctl", "--user", "restart", "customer@"+inst+".service")
+			_ = runAs(home, uid, "systemctl", "--user", "daemon-reload")
+			_ = runAs(home, uid, "systemctl", "--user", "restart", "customer@"+inst+".service")
 		}
 		var b strings.Builder
 		for _, o := range others {

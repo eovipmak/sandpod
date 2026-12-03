@@ -17,16 +17,25 @@ Environment=SANDPOD_TOKEN_FILE=/etc/sandpod/panel-api.token
 Environment=SANDPOD_REQUIRE_AUTH=1
 Environment=SANDPOD_REGISTRY=/etc/sandpod/customers.tsv
 Environment=SANDPOD_PROVISION_DB=/var/lib/sandpod-panel-api/provision.sqlite3
+Environment=SANDPOD_RESUMABLE_PROVISION=1
+Environment=SANDPOD_HOST_USER_MOUNT=1
 # Venv provision (host, once):
 #   python3 -m venv /opt/sandpod/panel-api-venv
 #   /opt/sandpod/panel-api-venv/bin/pip install -r /opt/sandpod/repo/modules/panel-api/requirements.txt
 ProtectSystem=strict
 StateDirectory=sandpod-panel-api
 StateDirectoryMode=0700
-ReadWritePaths=/etc/sandpod /tmp
-PrivateTmp=yes
-NoNewPrivileges=yes
-Restart=on-failure
+# The host provisioning backend creates accounts and Quadlet homes. useradd
+# updates the account databases with atomic writes in /etc; rootless Podman
+# also needs user runtime files and the temporary image-transfer directory.
+ReadWritePaths=/etc /home /tmp /var/tmp /run/user
+# User commands reach the host mount namespace and must see staged archives.
+PrivateTmp=no
+# Permit the rootless helpers to invoke setuid newuidmap/newgidmap.
+NoNewPrivileges=no
+# Uvicorn exits successfully at --limit-max-requests; recycle automatically.
+Restart=always
+RestartSec=1s
 
 [Install]
 WantedBy=multi-user.target

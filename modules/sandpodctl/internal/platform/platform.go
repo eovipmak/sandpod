@@ -93,7 +93,14 @@ func AsUser(serviceUser, home string, uid int, prog string, args ...string) *exe
 		fmt.Sprintf("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%d/bus", uid),
 		prog,
 	}
-	c := exec.Command("runuser", append(full, args...)...)
+	userArgs := append(full, args...)
+	c := exec.Command("runuser", userArgs...)
+	if uid > 0 && filepath.IsAbs(home) && os.Getenv("SANDPOD_HOST_USER_MOUNT") == "1" {
+		// The API service has private mounts. Podman and the user manager
+		// share the host mounts, so enter them immediately before dropping UID.
+		hostArgs := []string{"--mount=/proc/1/ns/mnt", "--wd=" + home, "--", "/usr/sbin/runuser"}
+		c = exec.Command("/usr/bin/nsenter", append(hostArgs, userArgs...)...)
+	}
 	// runuser keeps the caller's cwd; when an operator runs sandpodctl from
 	// root's home the service account cannot chdir there. Pin it to the home
 	// we already resolved for the account.
