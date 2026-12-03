@@ -9,10 +9,13 @@ Debug helpers:
                   every mutating endpoint; panel devs don't need root data).
   X-Request-ID -> echoed back + in JSON error; logged with method/path/exit.
 """
+import hashlib
 import json
 import logging
 import os
 import re
+import sqlite3
+import threading
 import time
 import uuid
 from typing import Literal
@@ -24,9 +27,11 @@ from pydantic import BaseModel, Field, field_validator
 
 try:  # package import (uvicorn panel-api.app:app)
     from . import jobs
+    from .provision_ledger import Operation, ProvisionLedger
     from .sh import build_cmd, exit_to_http, run_script
 except ImportError:  # top-level import (pytest with sys.path)
     import jobs  # type: ignore[no-redef]
+    from provision_ledger import Operation, ProvisionLedger  # type: ignore
     from sh import build_cmd, exit_to_http, run_script  # type: ignore
 
 log = logging.getLogger("sandpod.panel-api")
@@ -37,6 +42,8 @@ REGISTRY = os.environ.get("SANDPOD_REGISTRY", "/etc/sandpod/customers.tsv")
 # client). Per-site rate-limit/DDoS/WAF belongs to the edge team (out of
 # scope per scope.md §3), so we only cap what the daemon itself parses.
 MAX_BODY_BYTES = int(os.environ.get("SANDPOD_MAX_BODY_BYTES", "1048576"))
+PROVISION_KEY = re.compile(r"[0-9a-f]{32}")
+PROVISION_LOCK = threading.Lock()
 
 
 def _token_path() -> str:
@@ -431,8 +438,72 @@ def list_customers():
     return get_customers(strict=True)
 
 
+def provision_ledger() -> ProvisionLedger:
+    path = os.environ.get("SANDPOD_PROVISION_DB")
+    if not path:
+        raise HTTPException(status_code=503, detail={"error": "provision operation ledger unavailable"})
+    return ProvisionLedger(path)
+
+
+def validate_provision_key(key: str):
+    if not PROVISION_KEY.fullmatch(key):
+        raise HTTPException(status_code=400, detail={"error": "invalid provision operation key"})
+
+
+def provision_outcome(ledger: ProvisionLedger, key: str, operation: Operation) -> str:
+    if operation.status != "pending":
+        return operation.status
+    job = jobs.get(operation.job_id)
+    if job and job["status"] in ("queued", "running"):
+        return "pending"
+    # The worker may have committed the result between the ledger read and this
+    # job lookup. Re-read before declaring that durable completion is unavailable.
+    latest = ledger.get(key)
+    if latest is not None and latest.status != "pending":
+        return latest.status
+    return "unknown"
+
+
+def keyed_provision(key: str, req: ProvisionRequest, args: list[str]) -> Job:
+    validate_provision_key(key)
+    ledger = provision_ledger()
+    # The backend argv normalizes JSON field order and omitted/null values.
+    # Store its digest to compare replays without retaining the full request.
+    request_hash = hashlib.sha256(json.dumps(args, separators=(",", ":")).encode()).hexdigest()
+    try:
+        with PROVISION_LOCK:
+            operation = ledger.get(key)
+            if operation is not None:
+                if operation.request_hash != request_hash:
+                    raise HTTPException(status_code=409, detail={"error": "provision operation key already used"})
+                status = provision_outcome(ledger, key, operation)
+                if status == "unknown":
+                    raise HTTPException(status_code=409, detail={"error": "provision operation outcome unknown"})
+                return Job(jobId=operation.job_id, status="queued" if status == "pending" else status)
+
+            job_id = uuid.uuid4().hex[:12]
+            acquire_or_409(req.instance, f"instance {req.instance} busy (job running)")
+            try:
+                ports = {port for port in (req.webPort, req.sshPort) if port is not None}
+                if any(customer["instance"] == req.instance or ports.intersection(
+                       (customer["webPort"], customer["sshPort"])) for customer in get_customers(strict=True)):
+                    raise HTTPException(status_code=409, detail={"error": "provision instance or port already allocated"})
+                if not ledger.claim(key, request_hash, req.instance, req.webPort, req.sshPort, job_id):
+                    raise HTTPException(status_code=409, detail={"error": "provision instance or port already reserved"})
+            except Exception:
+                jobs.release(req.instance)
+                raise
+            jobs.submit("provision", "provision", args, instance=req.instance, job_id=job_id,
+                        on_finish=lambda code: ledger.finish(key, job_id, code))
+            return Job(jobId=job_id, status="queued")
+    except (OSError, sqlite3.Error):
+        log.error("Provision operation ledger unavailable")
+        raise HTTPException(status_code=503, detail={"error": "provision operation ledger unavailable"}) from None
+
+
 @app.post("/v1/customers", status_code=202, dependencies=[Depends(require_auth)])
-def provision(req: ProvisionRequest, request: Request, dry_run: bool = False):
+def provision(req: ProvisionRequest, request: Request, dry_run: bool = False,
+              idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
     err = validate_provision(req)
     if err:
         raise HTTPException(status_code=400, detail={
@@ -446,10 +517,27 @@ def provision(req: ProvisionRequest, request: Request, dry_run: bool = False):
             args += [flag, str(val)]
     if dry_run:
         return {"dryRun": True, "cmd": build_cmd("provision", args)}
+    if idempotency_key is not None:
+        return keyed_provision(idempotency_key, req, args)
     acquire_or_409(req.instance, f"instance {req.instance} busy (job running)")
     return Job(jobId=jobs.submit("provision", "provision", args,
                                  instance=req.instance),
                status="queued")
+
+
+@app.get("/v1/provision-operations/{operationId}", dependencies=[Depends(require_auth)])
+def get_provision_operation(operationId: str):
+    validate_provision_key(operationId)
+    ledger = provision_ledger()
+    try:
+        with PROVISION_LOCK:
+            operation = ledger.get(operationId)
+            if operation is not None:
+                return {"status": provision_outcome(ledger, operationId, operation), "jobId": operation.job_id}
+    except (OSError, sqlite3.Error):
+        log.error("Provision operation ledger unavailable")
+        raise HTTPException(status_code=503, detail={"error": "provision operation ledger unavailable"}) from None
+    raise HTTPException(status_code=404, detail={"error": "unknown provision operation"})
 
 
 @app.delete("/v1/customers/{iid}", status_code=202, dependencies=[Depends(require_auth)])

@@ -19,6 +19,12 @@ không re-implement policy. Chỉ còn một server: `app.py` (FastAPI).
 
 * Queue `202 + jobId`, poll `GET /v1/jobs/{id}`; `GET /v1/jobs` chỉ summaries
   (không stdout — creds DB chỉ lấy qua `get(jobId)` đúng 1 lần, panel cất vault).
+* `POST /v1/customers` hỗ trợ `Idempotency-Key` (32 ký tự hex thường) khi đặt
+  `SANDPOD_PROVISION_DB` trỏ tới file SQLite bền vững. Đọc kết quả qua
+  `GET /v1/provision-operations/{operationId}`. Gửi lại cùng key và tham số
+  giữ nguyên job khi đã có kết quả hoặc job còn chạy. Nếu daemon dừng trước
+  khi lưu kết quả, API chỉ báo `unknown` và giữ chỗ để đối soát. Lỗi từ chối
+  do quá tải trước khi tạo job không giữ key. Ledger không lưu stdout/stderr.
 * Lock theo instance: provision/remove/backup/ssh-key trùng → `409`;
   2 rollout song song → `409`; reload nginx cũng `409` khi đang chạy.
 * Fail-fast `400` trước khi queue (sai cpus/memory/port... không tạo job rác).
@@ -52,6 +58,8 @@ systemctl daemon-reload && systemctl start sandpod-panel-api.service
 Service chạy as root, listen loopback-only `127.0.0.1:8741`, hardening
 `ProtectSystem=strict + PrivateTmp=yes + NoNewPrivileges=yes`, `ExecStartPre`
 từ chối boot khi token thiếu/không `0600` (`SANDPOD_REQUIRE_AUTH=1`).
+Unit đặt ledger cấp phát tại `/var/lib/sandpod-panel-api/provision.sqlite3`.
+Giữ file này qua các lần nâng cấp để bảo toàn lịch sử khóa cấp phát.
 
 ## Self-protection (đúng phạm vi, thay rate-limit IP)
 

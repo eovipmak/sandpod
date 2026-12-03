@@ -37,8 +37,10 @@ paths:
         '500': { $ref: '#/components/responses/RegistryReadFail' }
     post:
       summary: Provision customer (async, wraps sandpodctl provision-customer)
+      description: With Idempotency-Key, records the operation before dispatch. Repeating the same effective request with the same key replays the original job. A preview never creates a record.
       parameters:
         - { name: dry_run, in: query, required: false, schema: { type: boolean, default: false } }
+        - { name: Idempotency-Key, in: header, required: false, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }
       requestBody:
         required: true
         content:
@@ -46,7 +48,7 @@ paths:
             schema: { $ref: '#/components/schemas/ProvisionRequest' }
       responses:
         '202':
-          description: queued
+          description: queued or replay of an existing keyed job
           content:
             application/json:
               schema:
@@ -54,8 +56,23 @@ paths:
                   - { $ref: '#/components/schemas/Job' }
                   - { $ref: '#/components/schemas/MutationPreview' }
         '400': { $ref: '#/components/responses/BadArgs' }
-        '409': { description: 'instance busy or global job cap (10) reached' }
+        '409': { description: 'instance busy, global job cap reached, allocation collision, mismatched key reuse, or unknown outcome' }
         '413': { description: 'body over 1 MiB' }
+        '503': { description: 'durable operation ledger unavailable for a keyed request' }
+  /provision-operations/{operationId}:
+    get:
+      summary: Read a durable provisioning outcome without job output
+      parameters:
+        - { name: operationId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }
+      responses:
+        '200': { description: recorded outcome, content: { application/json: { schema: { $ref: '#/components/schemas/ProvisionOperation' } } } }
+        '400': { description: invalid operation ID }
+        '404':
+          description: No such operation in the available ledger
+          content:
+            application/json:
+              example: { detail: { error: 'unknown provision operation' } }
+        '503': { description: operation ledger unavailable }
   /customers/{id}/sites:
     get:
       summary: List sites (wraps sandpodctl list-sites --json)
@@ -353,6 +370,12 @@ components:
         exitCode: { type: integer, nullable: true }
         stdout: { type: string }
         stderr: { type: string }
+    ProvisionOperation:
+      type: object
+      required: [status, jobId]
+      properties:
+        status: { type: string, enum: [pending, done, failed, unknown] }
+        jobId: { type: string, nullable: true, pattern: '^[0-9a-f]{12}$' }
     Ok:
       type: object
       required: [ok]
