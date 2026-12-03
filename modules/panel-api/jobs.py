@@ -12,6 +12,7 @@ in-memory and pruned.
 """
 from collections.abc import Callable
 import logging
+import os
 import re
 import threading
 import time
@@ -73,8 +74,11 @@ def _finish(jid, code, so, se):
 def submit(label: str, script: str, args: list, timeout: int = 1800,
            instance: str | None = None,
            cleanup: list | None = None, *, job_id: str | None = None,
-           on_finish: Callable[[int | None], None] | None = None) -> str:
+           on_finish: Callable[[int | None], None] | None = None,
+           lock_fd: int | None = None) -> str:
     jid = job_id or uuid.uuid4().hex[:12]
+    # Own our descriptor independently of the caller's request lifetime.
+    backend_lock = os.dup(lock_fd) if lock_fd is not None else None
     with _LOCK:
         _JOBS[jid] = {"jobId": jid, "label": label, "status": "queued",
                       "exitCode": None, "stdout": "", "stderr": "",
@@ -83,13 +87,13 @@ def submit(label: str, script: str, args: list, timeout: int = 1800,
             _INSTANCE_BUSY[instance] = jid
 
     def _run():
-        import os as _os
         with _LOCK:
             if jid in _JOBS:
                 _JOBS[jid]["status"] = "running"
         code, so, se = None, "", ""
         try:
-            code, so, se = run_script(script, args, timeout=timeout)
+            options = {} if backend_lock is None else {"lock_fd": backend_lock}
+            code, so, se = run_script(script, args, timeout=timeout, **options)
         except Exception:
             log.error("Unexpected backend error for job %s", jid)
         finally:
@@ -98,10 +102,12 @@ def submit(label: str, script: str, args: list, timeout: int = 1800,
                     on_finish(code)
                 except Exception:
                     log.error("Could not persist completion for job %s", jid)
+            if backend_lock is not None:
+                os.close(backend_lock)
             _finish(jid, 1 if code is None else code, so, se)
             for path in cleanup or []:
                 try:
-                    _os.unlink(path)
+                    os.unlink(path)
                 except OSError:
                     pass
 
@@ -109,6 +115,8 @@ def submit(label: str, script: str, args: list, timeout: int = 1800,
         threading.Thread(target=_run, daemon=True).start()
     except Exception:
         # Never leave a stale "claimed"/jid reservation -> permanent 409.
+        if backend_lock is not None:
+            os.close(backend_lock)
         with _LOCK:
             _JOBS.pop(jid, None)
             if instance and _INSTANCE_BUSY.get(instance) == jid:
