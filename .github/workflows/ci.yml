@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  sandpodctl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: modules/sandpodctl/go.mod
+          cache-dependency-path: modules/sandpodctl/go.mod
+      - run: go test ./...
+        working-directory: modules/sandpodctl
+      - run: go build -trimpath -o "${RUNNER_TEMP}/sandpodctl" ./cmd/sandpodctl
+        working-directory: modules/sandpodctl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sandpodctl-linux-amd64
+          path: ${{ runner.temp }}/sandpodctl
+          if-no-files-found: error
+
+  panel-api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: modules/panel-api/requirements.txt
+      - run: python -m pip install -r modules/panel-api/requirements.txt pytest
+      - run: python -m pytest modules/panel-api/tests/ -q
+      - if: hashFiles('.codex/operations/test_run.py') != ''
+        run: python -m unittest discover -s .codex/operations -p 'test_*.py'

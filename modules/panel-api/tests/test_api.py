@@ -10,6 +10,7 @@ import time
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 FIX = "/tmp/sapi-fastapi-fixture"
+FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures")
 
 
 def _write(path, body):
@@ -73,6 +74,54 @@ def test_customers_and_sites_and_resources():
     assert c.get("/v1/customers/001/sites").json()["php_sites"] == []
     assert c.get("/v1/customers/001/resources").json() == {"instance": "001"}
     assert c.get("/v1/customers/999/sites").status_code == 404
+
+
+def test_customer_registry_empty_and_unreadable_are_distinct():
+    c = _client()
+    import json
+    with open(os.path.join(FIXTURES, "registry-empty.json")) as fh:
+        expected_empty = json.load(fh)
+    with open(os.path.join(FIXTURES, "registry-unreadable.json")) as fh:
+        expected_error = json.load(fh)
+    registry = os.environ["SANDPOD_REGISTRY"]
+    empty = os.path.join(FIX, "empty-customers.tsv")
+    with open(empty, "w") as fh:
+        fh.write("# valid empty registry\n")
+    os.environ["SANDPOD_REGISTRY"] = empty
+    try:
+        r = c.get("/v1/customers")
+        assert r.status_code == 200 and r.json() == expected_empty
+        os.environ["SANDPOD_REGISTRY"] = os.path.join(FIX, "missing", "customers.tsv")
+        r = c.get("/v1/customers")
+        assert r.status_code == 500
+        assert r.json() == expected_error
+        assert "/tmp/" not in r.text and "customers.tsv" not in r.text
+    finally:
+        os.environ["SANDPOD_REGISTRY"] = registry
+
+
+def test_host_nginx_preview_and_execution_fixtures():
+    c = _client()
+    import json
+    with open(os.path.join(FIXTURES, "host-nginx-preview.json")) as fh:
+        expected = json.load(fh)
+    r = c.post("/v1/host-nginx/reload?dry_run=true")
+    assert r.status_code == 202
+    actual = r.json()
+    expected_cmds = [[os.environ["SANDPOD_SANDPODCTL"] if part == "$SANDPOD_SANDPODCTL" else part
+                      for part in cmd] for cmd in expected["cmds"]]
+    assert actual["dryRun"] == expected["dryRun"] is True
+    assert actual["cmds"] == expected_cmds
+    assert "cmd" not in actual
+    r = c.post("/v1/host-nginx/reload")
+    assert r.status_code == 202
+    with open(os.path.join(FIXTURES, "host-nginx-execution.json")) as fh:
+        expected = json.load(fh)
+    actual = r.json()
+    assert actual["status"] == expected["status"] == "queued"
+    assert isinstance(actual["jobId"], str) and actual["jobId"]
+    expected["jobId"] = actual["jobId"]
+    assert actual == expected
 
 
 def test_mutation_and_dry_run():

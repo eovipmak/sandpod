@@ -49,3 +49,13 @@ def test_no_panel_policy_in_api():
     src = open(os.path.join(API, "app.py")).read().lower()
     for kw in ["billing", "acme", "certbot", "listen 443"]:
         assert kw not in src, f"policy leak: {kw}"
+
+
+def test_openapi_documents_preview_execution_and_registry_failure():
+    src = open(os.path.join(API, "openapi.yaml")).read()
+    assert "MutationPreview" in src and "MutationResult" in src
+    assert "RegistryReadFail" in src and "customer registry unavailable" in src
+    nginx = src.split("  /host-nginx/reload:", 1)[1].split("\n  /", 1)[0]
+    assert "'202'" in nginx and "HostNginxPreview" in nginx and "Job" in nginx
+    preview = src.split("    HostNginxPreview:", 1)[1].split("    MutationResult:", 1)[0]
+    assert "required: [dryRun, cmds]" in preview

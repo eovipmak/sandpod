@@ -29,10 +29,18 @@ func TestMapSetDel(t *testing.T) {
 	if err := MapSet(p, "php_fpm_backend", "shop.example.com", "127.0.0.1:9084"); err != nil {
 		t.Fatal(err)
 	}
+	// Updating an existing hostname must retain the hostname, since list-sites
+	// derives both its domain inventory and backend from this map.
+	if err := MapSet(p, "php_fpm_backend", "shop.example.com", "127.0.0.1:9085"); err != nil {
+		t.Fatal(err)
+	}
 	raw, _ := os.ReadFile(p)
 	m := ParseMap(string(raw), "php_fpm_backend")
-	if m["shop.example.com"] != "127.0.0.1:9084" || m["default"] != "127.0.0.1:9000" {
+	if m["shop.example.com"] != "127.0.0.1:9085" || m["default"] != "127.0.0.1:9000" {
 		t.Fatalf("mapset wrong: %v", m)
+	}
+	if ParseMap(string(raw), "site_root")["shop.example.com"] != "/srv/customer/shop.example.com" {
+		t.Fatalf("updating PHP backend changed site_root map: %s", raw)
 	}
 	if err := MapDel(p, "site_root", "shop.example.com"); err != nil {
 		t.Fatal(err)

@@ -34,6 +34,7 @@ paths:
               schema:
                 type: array
                 items: { $ref: '#/components/schemas/Customer' }
+        '500': { $ref: '#/components/responses/RegistryReadFail' }
     post:
       summary: Provision customer (async, wraps sandpodctl provision-customer)
       parameters:
@@ -48,7 +49,10 @@ paths:
           description: queued
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Job' }
+              schema:
+                oneOf:
+                  - { $ref: '#/components/schemas/Job' }
+                  - { $ref: '#/components/schemas/MutationPreview' }
         '400': { $ref: '#/components/responses/BadArgs' }
         '409': { description: 'instance busy or global job cap (10) reached' }
         '413': { description: 'body over 1 MiB' }
@@ -78,7 +82,7 @@ paths:
           description: ok
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Ok' }
+              schema: { $ref: '#/components/schemas/MutationResult' }
         '400': { $ref: '#/components/responses/BadArgs' }
         '500': { $ref: '#/components/responses/RuntimeFail' }
   /customers/{id}/sites/{domain}:
@@ -98,7 +102,7 @@ paths:
               properties:
                 php: { type: string, enum: ['8.2', '8.3', '8.4', '8.5', '8.6'] }
       responses:
-        '200': { description: ok, content: { application/json: { schema: { $ref: '#/components/schemas/Ok' } } } }
+        '200': { description: ok, content: { application/json: { schema: { $ref: '#/components/schemas/MutationResult' } } } }
         '400': { $ref: '#/components/responses/BadArgs' }
     delete:
       summary: Remove site (wraps sandpodctl remove-site; ?delete_data=true appends --delete-data, query only, no body)
@@ -108,7 +112,7 @@ paths:
         - { name: delete_data, in: query, required: false, schema: { type: boolean, default: false } }
         - { name: dry_run, in: query, required: false, schema: { type: boolean, default: false } }
       responses:
-        '200': { description: ok, content: { application/json: { schema: { $ref: '#/components/schemas/Ok' } } } }
+        '200': { description: ok, content: { application/json: { schema: { $ref: '#/components/schemas/MutationResult' } } } }
         '400': { $ref: '#/components/responses/BadArgs' }
   /customers/{id}:
     delete:
@@ -120,7 +124,7 @@ paths:
         - { name: delete_registry_entry, in: query, required: false, schema: { type: boolean, default: false } }
         - { name: dry_run, in: query, required: false, schema: { type: boolean, default: false } }
       responses:
-        '202': { description: queued, content: { application/json: { schema: { $ref: '#/components/schemas/Job' } } } }
+        '202': { description: queued, content: { application/json: { schema: { oneOf: [{ $ref: '#/components/schemas/Job' }, { $ref: '#/components/schemas/MutationPreview' }] } } } }
         '400': { $ref: '#/components/responses/BadArgs' }
         '409': { description: 'instance busy or global job cap reached' }
   /customers/{id}/port-apps:
@@ -135,7 +139,7 @@ paths:
           application/json:
             schema: { $ref: '#/components/schemas/AddPortAppRequest' }
       responses:
-        '200': { description: ok, content: { application/json: { schema: { $ref: '#/components/schemas/Ok' } } } }
+        '200': { description: ok, content: { application/json: { schema: { $ref: '#/components/schemas/MutationResult' } } } }
         '400': { $ref: '#/components/responses/BadArgs' }
   /customers/{id}/port-apps/{domain}:
     delete:
@@ -146,7 +150,7 @@ paths:
         - { name: delete_data, in: query, required: false, schema: { type: boolean, default: false } }
         - { name: dry_run, in: query, required: false, schema: { type: boolean, default: false } }
       responses:
-        '200': { description: ok, content: { application/json: { schema: { $ref: '#/components/schemas/Ok' } } } }
+        '200': { description: ok, content: { application/json: { schema: { $ref: '#/components/schemas/MutationResult' } } } }
         '400': { $ref: '#/components/responses/BadArgs' }
   /customers/{id}/reload:
     post:
@@ -166,7 +170,7 @@ paths:
                   type: string
                   description: 'php-8.3 | app-<domain>'
       responses:
-        '200': { description: ok, content: { application/json: { schema: { $ref: '#/components/schemas/Ok' } } } }
+        '200': { description: ok, content: { application/json: { schema: { $ref: '#/components/schemas/MutationResult' } } } }
   /customers/{id}/resources:
     get:
       summary: Resource report (wraps sandpodctl resource-report --json)
@@ -190,7 +194,7 @@ paths:
               properties:
                 publicKey: { type: string, description: 'ssh-ed25519/rsa/ecdsa/dss <base64> [comment], single line, max 4095 chars' }
       responses:
-        '202': { description: queued (async job, wraps sandpodctl add-ssh-key), content: { application/json: { schema: { $ref: '#/components/schemas/Job' } } } }
+        '202': { description: queued (async job, wraps sandpodctl add-ssh-key), content: { application/json: { schema: { oneOf: [{ $ref: '#/components/schemas/Job' }, { $ref: '#/components/schemas/MutationPreview' }] } } } }
         '409': { description: 'instance busy or global job cap reached (fix-forward, re-run after)' }
   /customers/{id}/backups:
     post:
@@ -199,7 +203,7 @@ paths:
         - { name: id, in: path, required: true, schema: { type: string } }
         - { name: dry_run, in: query, required: false, schema: { type: boolean, default: false } }
       responses:
-        '202': { description: queued, content: { application/json: { schema: { $ref: '#/components/schemas/Job' } } } }
+        '202': { description: queued, content: { application/json: { schema: { oneOf: [{ $ref: '#/components/schemas/Job' }, { $ref: '#/components/schemas/MutationPreview' }] } } } }
         '409': { description: 'instance busy or global job cap reached (fix-forward, re-run after)' }
   /dbs:
     post:
@@ -217,7 +221,7 @@ paths:
                 dbName: { type: string, pattern: '^[A-Za-z0-9_]+$', maxLength: 64 }
                 dbUser: { type: string, pattern: '^[A-Za-z0-9_]+$', maxLength: 64 }
       responses:
-        '202': { description: queued, content: { application/json: { schema: { $ref: '#/components/schemas/Job' } } } }
+        '202': { description: queued, content: { application/json: { schema: { oneOf: [{ $ref: '#/components/schemas/Job' }, { $ref: '#/components/schemas/MutationPreview' }] } } } }
         '400': { $ref: '#/components/responses/BadArgs' }
         '409': { description: 'instance busy or global job cap reached (fix-forward, re-run after)' }
         '413': { description: 'body over 1 MiB' }
@@ -227,7 +231,14 @@ paths:
       parameters:
         - { name: dry_run, in: query, required: false, schema: { type: boolean, default: false } }
       responses:
-        '202': { description: queued, content: { application/json: { schema: { $ref: '#/components/schemas/Job' } } } }
+        '202':
+          description: queued job or dry-run preview
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - { $ref: '#/components/schemas/Job' }
+                  - { $ref: '#/components/schemas/HostNginxPreview' }
         '409': { description: 'instance busy or global job cap reached (fix-forward, re-run after)' }
   /rollouts/php:
     post:
@@ -239,7 +250,7 @@ paths:
           application/json:
             schema: { $ref: '#/components/schemas/RolloutRequest' }
       responses:
-        '202': { description: queued, content: { application/json: { schema: { $ref: '#/components/schemas/Job' } } } }
+        '202': { description: queued, content: { application/json: { schema: { oneOf: [{ $ref: '#/components/schemas/Job' }, { $ref: '#/components/schemas/MutationPreview' }] } } } }
         '409': { description: 'instance busy or global job cap reached (fix-forward, re-run after)' }
   /rollouts/app:
     post:
@@ -251,7 +262,7 @@ paths:
           application/json:
             schema: { $ref: '#/components/schemas/RolloutRequest' }
       responses:
-        '202': { description: queued, content: { application/json: { schema: { $ref: '#/components/schemas/Job' } } } }
+        '202': { description: queued, content: { application/json: { schema: { oneOf: [{ $ref: '#/components/schemas/Job' }, { $ref: '#/components/schemas/MutationPreview' }] } } } }
         '409': { description: 'instance busy or global job cap reached (fix-forward, re-run after)' }
   /jobs:
     get:
@@ -272,6 +283,16 @@ components:
   responses:
     BadArgs: { description: 'script exit 2 (bad input)' }
     RuntimeFail: { description: 'script exit 1 (runtime failure, .bak rollback attempted)' }
+    RegistryReadFail:
+      description: Registry could not be read; the response contains no host path or credentials.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ApiError' }
+          example:
+            detail:
+              error: customer registry unavailable
+              exitCode: 1
+              stderr: ''
   schemas:
     Health: { type: object, properties: { ok: { type: boolean }, version: { type: string } } }
     Customer:
@@ -325,6 +346,7 @@ components:
         skipUpdate: { type: boolean, default: false }
     Job:
       type: object
+      required: [jobId, status]
       properties:
         jobId: { type: string }
         status: { type: string, enum: [queued, running, done, failed] }
@@ -333,9 +355,38 @@ components:
         stderr: { type: string }
     Ok:
       type: object
+      required: [ok]
       properties:
         ok: { type: boolean }
         stdout: { type: string }
         stderr: { type: string }
         warnings: { type: array, items: { type: string } }
         requestId: { type: string }
+    MutationPreview:
+      type: object
+      required: [dryRun, cmd]
+      properties:
+        dryRun: { type: boolean, enum: [true] }
+        cmd: { type: array, items: { type: string } }
+        requestId: { type: string }
+    HostNginxPreview:
+      type: object
+      required: [dryRun, cmds]
+      properties:
+        dryRun: { type: boolean, enum: [true] }
+        cmds: { type: array, items: { type: array, items: { type: string } } }
+    MutationResult:
+      oneOf:
+        - { $ref: '#/components/schemas/Ok' }
+        - { $ref: '#/components/schemas/MutationPreview' }
+    ApiError:
+      type: object
+      required: [detail]
+      properties:
+        detail:
+          type: object
+          required: [error, exitCode, stderr]
+          properties:
+            error: { type: string }
+            exitCode: { type: integer }
+            stderr: { type: string }
