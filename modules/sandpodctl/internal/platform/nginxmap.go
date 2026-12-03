@@ -38,7 +38,10 @@ func MapSet(confPath, v, key, value string) error {
 	// replace existing `key value;` line
 	lineRe := regexp.MustCompile(`(?m)^([ \t]+)` + regexp.QuoteMeta(key) + `[ \t]+[^;\n]+;\s*\n`)
 	if lineRe.MatchString(inner) {
-		inner = lineRe.ReplaceAllString(inner, `$1`+key+`  `+value+";\n")
+		inner = lineRe.ReplaceAllStringFunc(inner, func(line string) string {
+			indent := lineRe.FindStringSubmatch(line)[1]
+			return indent + key + "  " + value + ";\n"
+		})
 	} else if key == "default" {
 		defRe := regexp.MustCompile(`(?m)^([ \t]+)default[ \t]+[^;\n]+;\s*\n`)
 		inner = defRe.ReplaceAllString(inner, `$1default  `+value+";\n")

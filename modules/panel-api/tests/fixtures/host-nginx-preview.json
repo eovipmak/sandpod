@@ -1,0 +1,7 @@
+{
+  "dryRun": true,
+  "cmds": [
+    ["$SANDPOD_SANDPODCTL", "generate-site-conf"],
+    ["$SANDPOD_SANDPODCTL", "reload-host-nginx"]
+  ]
+}

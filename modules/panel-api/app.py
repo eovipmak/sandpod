@@ -320,7 +320,7 @@ def raise_script_error(op: str, code: int, stdout: str, stderr: str):
 
 # ---------- helpers ----------
 
-def get_customers() -> list[dict]:
+def get_customers(*, strict: bool = False) -> list[dict]:
     out = []
     try:
         with open(os.environ.get("SANDPOD_REGISTRY", REGISTRY)) as fh:
@@ -338,7 +338,11 @@ def get_customers() -> list[dict]:
                             "sshPort": int(ssh) if ssh.isdigit() else ssh,
                             "image": img})
     except OSError:
-        pass
+        if strict:
+            # Keep filesystem details out of the public error response.
+            raise HTTPException(status_code=500, detail={
+                "error": "customer registry unavailable", "exitCode": 1,
+                "stderr": ""})
     return out
 
 
@@ -424,7 +428,7 @@ def health():
 
 @app.get("/v1/customers", dependencies=[Depends(require_auth)])
 def list_customers():
-    return get_customers()
+    return get_customers(strict=True)
 
 
 @app.post("/v1/customers", status_code=202, dependencies=[Depends(require_auth)])
