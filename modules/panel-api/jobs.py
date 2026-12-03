@@ -10,6 +10,8 @@ We NEVER log stdout/stderr to the journal — audit() only sees
 label/instance/exit. Panel must store creds in its vault; history is
 in-memory and pruned.
 """
+from collections.abc import Callable
+import logging
 import re
 import threading
 import time
@@ -27,6 +29,7 @@ _MAX_JOBS = 200
 # that belongs to the edge team): bound concurrent queued/running jobs so
 # one panel loop cannot fork unbounded threads/processes on the host.
 _MAX_CONCURRENT = 10
+log = logging.getLogger("sandpod.panel-api")
 
 
 def active_count() -> int:
@@ -69,8 +72,9 @@ def _finish(jid, code, so, se):
 
 def submit(label: str, script: str, args: list, timeout: int = 1800,
            instance: str | None = None,
-           cleanup: list | None = None) -> str:
-    jid = uuid.uuid4().hex[:12]
+           cleanup: list | None = None, *, job_id: str | None = None,
+           on_finish: Callable[[int | None], None] | None = None) -> str:
+    jid = job_id or uuid.uuid4().hex[:12]
     with _LOCK:
         _JOBS[jid] = {"jobId": jid, "label": label, "status": "queued",
                       "exitCode": None, "stdout": "", "stderr": "",
@@ -83,13 +87,23 @@ def submit(label: str, script: str, args: list, timeout: int = 1800,
         with _LOCK:
             if jid in _JOBS:
                 _JOBS[jid]["status"] = "running"
-        code, so, se = run_script(script, args, timeout=timeout)
-        _finish(jid, code, so, se)
-        for path in cleanup or []:
-            try:
-                _os.unlink(path)
-            except OSError:
-                pass
+        code, so, se = None, "", ""
+        try:
+            code, so, se = run_script(script, args, timeout=timeout)
+        except Exception:
+            log.error("Unexpected backend error for job %s", jid)
+        finally:
+            if on_finish is not None:
+                try:
+                    on_finish(code)
+                except Exception:
+                    log.error("Could not persist completion for job %s", jid)
+            _finish(jid, 1 if code is None else code, so, se)
+            for path in cleanup or []:
+                try:
+                    _os.unlink(path)
+                except OSError:
+                    pass
 
     try:
         threading.Thread(target=_run, daemon=True).start()

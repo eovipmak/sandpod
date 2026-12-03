@@ -9,10 +9,14 @@ Debug helpers:
                   every mutating endpoint; panel devs don't need root data).
   X-Request-ID -> echoed back + in JSON error; logged with method/path/exit.
 """
+import hashlib
 import json
 import logging
 import os
+import pwd
 import re
+import sqlite3
+import threading
 import time
 import uuid
 from typing import Literal
@@ -24,10 +28,14 @@ from pydantic import BaseModel, Field, field_validator
 
 try:  # package import (uvicorn panel-api.app:app)
     from . import jobs
+    from .provision_ledger import Operation, ProvisionLedger
     from .sh import build_cmd, exit_to_http, run_script
+    from .site_ledger import SiteLedger, site_lock
 except ImportError:  # top-level import (pytest with sys.path)
     import jobs  # type: ignore[no-redef]
+    from provision_ledger import Operation, ProvisionLedger  # type: ignore
     from sh import build_cmd, exit_to_http, run_script  # type: ignore
+    from site_ledger import SiteLedger, site_lock  # type: ignore
 
 log = logging.getLogger("sandpod.panel-api")
 VERSION = "4.0.0"
@@ -37,6 +45,8 @@ REGISTRY = os.environ.get("SANDPOD_REGISTRY", "/etc/sandpod/customers.tsv")
 # client). Per-site rate-limit/DDoS/WAF belongs to the edge team (out of
 # scope per scope.md §3), so we only cap what the daemon itself parses.
 MAX_BODY_BYTES = int(os.environ.get("SANDPOD_MAX_BODY_BYTES", "1048576"))
+PROVISION_KEY = re.compile(r"[0-9a-f]{32}")
+PROVISION_LOCK = threading.Lock()
 
 
 def _token_path() -> str:
@@ -431,8 +441,72 @@ def list_customers():
     return get_customers(strict=True)
 
 
+def provision_ledger() -> ProvisionLedger:
+    path = os.environ.get("SANDPOD_PROVISION_DB")
+    if not path:
+        raise HTTPException(status_code=503, detail={"error": "provision operation ledger unavailable"})
+    return ProvisionLedger(path)
+
+
+def validate_provision_key(key: str):
+    if not PROVISION_KEY.fullmatch(key):
+        raise HTTPException(status_code=400, detail={"error": "invalid provision operation key"})
+
+
+def provision_outcome(ledger: ProvisionLedger, key: str, operation: Operation) -> str:
+    if operation.status != "pending":
+        return operation.status
+    job = jobs.get(operation.job_id)
+    if job and job["status"] in ("queued", "running"):
+        return "pending"
+    # The worker may have committed the result between the ledger read and this
+    # job lookup. Re-read before declaring that durable completion is unavailable.
+    latest = ledger.get(key)
+    if latest is not None and latest.status != "pending":
+        return latest.status
+    return "unknown"
+
+
+def keyed_provision(key: str, req: ProvisionRequest, args: list[str]) -> Job:
+    validate_provision_key(key)
+    ledger = provision_ledger()
+    # The backend argv normalizes JSON field order and omitted/null values.
+    # Store its digest to compare replays without retaining the full request.
+    request_hash = hashlib.sha256(json.dumps(args, separators=(",", ":")).encode()).hexdigest()
+    try:
+        with PROVISION_LOCK:
+            operation = ledger.get(key)
+            if operation is not None:
+                if operation.request_hash != request_hash:
+                    raise HTTPException(status_code=409, detail={"error": "provision operation key already used"})
+                status = provision_outcome(ledger, key, operation)
+                if status == "unknown":
+                    raise HTTPException(status_code=409, detail={"error": "provision operation outcome unknown"})
+                return Job(jobId=operation.job_id, status="queued" if status == "pending" else status)
+
+            job_id = uuid.uuid4().hex[:12]
+            acquire_or_409(req.instance, f"instance {req.instance} busy (job running)")
+            try:
+                ports = {port for port in (req.webPort, req.sshPort) if port is not None}
+                if any(customer["instance"] == req.instance or ports.intersection(
+                       (customer["webPort"], customer["sshPort"])) for customer in get_customers(strict=True)):
+                    raise HTTPException(status_code=409, detail={"error": "provision instance or port already allocated"})
+                if not ledger.claim(key, request_hash, req.instance, req.webPort, req.sshPort, job_id):
+                    raise HTTPException(status_code=409, detail={"error": "provision instance or port already reserved"})
+            except Exception:
+                jobs.release(req.instance)
+                raise
+            jobs.submit("provision", "provision", args, instance=req.instance, job_id=job_id,
+                        on_finish=lambda code: ledger.finish(key, job_id, code))
+            return Job(jobId=job_id, status="queued")
+    except (OSError, sqlite3.Error):
+        log.error("Provision operation ledger unavailable")
+        raise HTTPException(status_code=503, detail={"error": "provision operation ledger unavailable"}) from None
+
+
 @app.post("/v1/customers", status_code=202, dependencies=[Depends(require_auth)])
-def provision(req: ProvisionRequest, request: Request, dry_run: bool = False):
+def provision(req: ProvisionRequest, request: Request, dry_run: bool = False,
+              idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
     err = validate_provision(req)
     if err:
         raise HTTPException(status_code=400, detail={
@@ -446,10 +520,27 @@ def provision(req: ProvisionRequest, request: Request, dry_run: bool = False):
             args += [flag, str(val)]
     if dry_run:
         return {"dryRun": True, "cmd": build_cmd("provision", args)}
+    if idempotency_key is not None:
+        return keyed_provision(idempotency_key, req, args)
     acquire_or_409(req.instance, f"instance {req.instance} busy (job running)")
     return Job(jobId=jobs.submit("provision", "provision", args,
                                  instance=req.instance),
                status="queued")
+
+
+@app.get("/v1/provision-operations/{operationId}", dependencies=[Depends(require_auth)])
+def get_provision_operation(operationId: str):
+    validate_provision_key(operationId)
+    ledger = provision_ledger()
+    try:
+        with PROVISION_LOCK:
+            operation = ledger.get(operationId)
+            if operation is not None:
+                return {"status": provision_outcome(ledger, operationId, operation), "jobId": operation.job_id}
+    except (OSError, sqlite3.Error):
+        log.error("Provision operation ledger unavailable")
+        raise HTTPException(status_code=503, detail={"error": "provision operation ledger unavailable"}) from None
+    raise HTTPException(status_code=404, detail={"error": "unknown provision operation"})
 
 
 @app.delete("/v1/customers/{iid}", status_code=202, dependencies=[Depends(require_auth)])
@@ -481,6 +572,10 @@ def remove_customer(iid: str, dry_run: bool = False,
 @app.get("/v1/customers/{iid}/sites", dependencies=[Depends(require_auth)])
 def list_sites(iid: str):
     c = lookup(iid)
+    return read_sites(c)
+
+
+def read_sites(c: dict):
     code, so, se = run_script("list_sites", [c["serviceUser"], c["container"], "--json"])
     if code != 0:
         raise HTTPException(status_code=exit_to_http(code),
@@ -492,17 +587,168 @@ def list_sites(iid: str):
             "error": "bad script JSON", "exitCode": 1, "stderr": ""})
 
 
+SITE_PHP_BACKENDS = {"8.2": 9082, "8.3": 9000, "8.4": 9084, "8.5": 9085, "8.6": 9086}
+
+
+def site_error(status: int, error: str) -> HTTPException:
+    return HTTPException(status_code=status, detail={"error": error})
+
+
+def site_ledger(key: str) -> SiteLedger:
+    if not PROVISION_KEY.fullmatch(key):
+        raise site_error(400, "invalid site operation key")
+    path = os.environ.get("SANDPOD_PROVISION_DB")
+    if not path:
+        raise site_error(503, "site operation ledger unavailable")
+    return SiteLedger(path)
+
+
+@app.get("/v1/site-operations/{operationId}", dependencies=[Depends(require_auth)])
+def get_site_operation(operationId: str):
+    ledger = site_ledger(operationId)
+    try:
+        operation = ledger.get(operationId)
+    except (OSError, sqlite3.Error):
+        raise site_error(503, "site operation ledger unavailable") from None
+    if operation is None:
+        raise site_error(404, "unknown site operation")
+    return {"status": operation.status}
+
+
+def observed_site(customer: dict, domain: str) -> tuple[str | None, str | None] | None:
+    try:
+        inventory = read_sites(customer)
+    except HTTPException:
+        raise site_error(503, "site inventory unavailable") from None
+    if not isinstance(inventory, dict):
+        raise site_error(503, "site inventory unavailable")
+    sites, apps = inventory.get("php_sites"), inventory.get("port_apps")
+    for rows in (sites, apps):
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get("domain"), str) for row in rows
+        ):
+            raise site_error(503, "site inventory unavailable")
+    if any(row["domain"] == domain for row in apps):
+        raise site_error(409, "site conflicts with port app")
+    # A partially installed port app can have only a Supervisor file. The
+    # legacy add-site command would delete it even when it isn't listed.
+    try:
+        home = pwd.getpwnam(customer["serviceUser"]).pw_dir
+    except KeyError:
+        raise site_error(503, "site service account unavailable") from None
+    for directory in ("sites", "supervisor"):
+        try:
+            os.lstat(os.path.join(home, "config", directory, f"{domain}.conf"))
+        except FileNotFoundError:
+            continue
+        raise site_error(409, "site conflicts with port app")
+    matching = [row for row in sites if row["domain"] == domain]
+    if not matching:
+        return None
+    if len(matching) != 1 or any(
+        name not in matching[0] or (matching[0][name] is not None and not isinstance(matching[0][name], str))
+        for name in ("root", "backend")
+    ):
+        raise site_error(503, "site inventory unavailable")
+    return matching[0]["root"], matching[0]["backend"]
+
+
+def keyed_site(key: str, iid: str, domain: str, php: str, primary: bool, name: str, request: Request):
+    ledger = site_ledger(key)
+    if not re.fullmatch(r"[0-9]{3}", iid) or not DOMAIN_RE.fullmatch(domain):
+        raise site_error(400, "invalid site identity")
+
+    def customer():
+        matches = [entry for entry in get_customers(strict=True) if entry["instance"] == iid]
+        if len(matches) != 1:
+            raise site_error(409, "site customer allocation unavailable")
+        return matches[0]
+
+    c = customer()
+    add = name == "add_site"
+    service_user = c["serviceUser"]
+    backend = f"127.0.0.1:{SITE_PHP_BACKENDS[php]}"
+    desired_root = "/srv/customer/public_html" if primary else f"/srv/customer/{domain}"
+    request_hash = hashlib.sha256(json.dumps(
+        [name, iid, c, domain, php, primary], sort_keys=True, separators=(",", ":")
+    ).encode()).hexdigest()
+    try:
+        with site_lock(ledger.path, service_user) as lock:
+            if customer() != c:
+                raise site_error(409, "site customer allocation changed")
+            operation = ledger.get(key)
+            if operation is not None and operation.request_hash != request_hash:
+                raise site_error(409, "site operation key already used")
+            if operation is not None and operation.status == "done":
+                return ok_result("", "", request)
+
+            current = observed_site(c, domain)
+            if operation is None:
+                if add and current is not None:
+                    raise site_error(409, "site already exists")
+                if not add and (current is None or not all(current)):
+                    raise site_error(409, "existing PHP site required")
+                old_root, old_backend = current or (None, None)
+                if not ledger.claim(key, request_hash, service_user, domain, old_root, old_backend):
+                    raise site_error(409, "site already reserved by another operation")
+            else:
+                old_root, old_backend = operation.old_root, operation.old_backend
+
+            if add:
+                if current is not None and (current[0] not in (None, desired_root)
+                                             or current[1] not in (None, backend)):
+                    raise site_error(409, "site changed since reservation")
+                args = [service_user, c["container"], domain, "--php", php]
+                if primary:
+                    args.append("--primary")
+            else:
+                if current is None or current[0] != old_root or current[1] not in (old_backend, backend):
+                    raise site_error(409, "site changed since reservation")
+                desired_root = old_root
+                args = [service_user, c["container"], domain, php]
+
+            # A pending key must complete a reload. The on-disk mapping can
+            # reflect the target even if a prior command stopped before reload.
+            code, so, se = run_script(name, args, lock_fd=lock)
+            if code != 0:
+                raise site_error(503, "site mutation incomplete")
+            if observed_site(c, domain) != (desired_root, backend):
+                raise site_error(503, "site mutation could not be verified")
+            ledger.finish(key)
+            return ok_result(so, se, request)
+    except BlockingIOError:
+        raise site_error(503, "customer site mutation busy") from None
+    except (OSError, sqlite3.Error):
+        raise site_error(503, "site operation ledger or inventory unavailable") from None
+
+
+def run_site_script(name: str, args: list):
+    path = os.environ.get("SANDPOD_PROVISION_DB")
+    if not path:
+        return run_script(name, args)
+    try:
+        with site_lock(path, args[0]) as lock:
+            return run_script(name, args, lock_fd=lock)
+    except BlockingIOError:
+        raise site_error(503, "customer site mutation busy") from None
+    except OSError:
+        raise site_error(503, "site operation lock unavailable") from None
+
+
 @app.post("/v1/customers/{iid}/sites", dependencies=[Depends(require_auth)])
-def add_site(iid: str, req: AddSiteRequest, request: Request, dry_run: bool = False):
-    c = lookup(iid)
+def add_site(iid: str, req: AddSiteRequest, request: Request, dry_run: bool = False,
+             idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
     domain = check_domain(req.domain)
+    if idempotency_key is not None and not dry_run:
+        return keyed_site(idempotency_key, iid, domain, req.php, req.primary, "add_site", request)
+    c = lookup(iid)
     args = [c["serviceUser"], c["container"], domain, "--php", req.php]
     if req.primary:
         args.append("--primary")
     r = script_or_500("add_site", args, request, dry_run)
     if r:
         return r
-    code, so, se = run_script("add_site", args)
+    code, so, se = run_site_script("add_site", args)
     if code != 0:
         raise_script_error("add-site", code, so, se)
     return ok_result(so, se, request)
@@ -510,14 +756,16 @@ def add_site(iid: str, req: AddSiteRequest, request: Request, dry_run: bool = Fa
 
 @app.patch("/v1/customers/{iid}/sites/{domain}", dependencies=[Depends(require_auth)])
 def set_php(iid: str, domain: str, req: SetPhpRequest, request: Request,
-            dry_run: bool = False):
-    c = lookup(iid)
+            dry_run: bool = False, idempotency_key: str | None = Header(default=None, alias="Idempotency-Key")):
     d = check_domain(domain)
+    if idempotency_key is not None and not dry_run:
+        return keyed_site(idempotency_key, iid, d, req.php, False, "set_php", request)
+    c = lookup(iid)
     args = [c["serviceUser"], c["container"], d, req.php]
     r = script_or_500("set_php", args, request, dry_run)
     if r:
         return r
-    code, so, se = run_script("set_php", args)
+    code, so, se = run_site_script("set_php", args)
     if code != 0:
         raise_script_error("set-php", code, so, se)
     return ok_result(so, se, request)
@@ -535,7 +783,7 @@ def delete_site(iid: str, domain: str, request: Request, dry_run: bool = False,
     r = script_or_500("remove_site", args, request, dry_run)
     if r:
         return r
-    code, so, se = run_script("remove_site", args)
+    code, so, se = run_site_script("remove_site", args)
     if code != 0:
         raise_script_error("remove-site", code, so, se)
     return ok_result(so, se, request)
@@ -555,7 +803,7 @@ def add_port_app(iid: str, req: AddPortAppRequest, request: Request,
     r = script_or_500("add_port", args, request, dry_run)
     if r:
         return r
-    code, so, se = run_script("add_port", args)
+    code, so, se = run_site_script("add_port", args)
     if code != 0:
         raise_script_error("add-port-app", code, so, se)
     return ok_result(so, se, request)
@@ -573,7 +821,7 @@ def delete_port_app(iid: str, domain: str, request: Request, dry_run: bool = Fal
     r = script_or_500("remove_port", args, request, dry_run)
     if r:
         return r
-    code, so, se = run_script("remove_port", args)
+    code, so, se = run_site_script("remove_port", args)
     if code != 0:
         raise_script_error("remove-port-app", code, so, se)
     return ok_result(so, se, request)

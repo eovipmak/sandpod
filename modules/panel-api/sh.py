@@ -53,11 +53,11 @@ def build_cmd(name: str, args: list) -> list:
     return [sandpodctl_bin(), SUBCOMMANDS[name]] + [str(a) for a in args]
 
 
-def run_script(name: str, args: list, timeout: int = 120) -> tuple[int, str, str]:
+def run_script(name: str, args: list, timeout: int = 120, *, lock_fd: int | None = None) -> tuple[int, str, str]:
     """Returns (exit, stdout, stderr). Exit 0 ok / 2 bad args / 1 runtime."""
     try:
         p = subprocess.run(build_cmd(name, args), capture_output=True,
-                           text=True, timeout=timeout)
+                           text=True, timeout=timeout, pass_fds=() if lock_fd is None else (lock_fd,))
         return p.returncode, p.stdout, p.stderr
     except FileNotFoundError as e:
         return 1, "", f"missing backend: {e}"
