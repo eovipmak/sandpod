@@ -25,6 +25,14 @@ không re-implement policy. Chỉ còn một server: `app.py` (FastAPI).
   giữ nguyên job khi đã có kết quả hoặc job còn chạy. Nếu daemon dừng trước
   khi lưu kết quả, API chỉ báo `unknown` và giữ chỗ để đối soát. Lỗi từ chối
   do quá tải trước khi tạo job không giữ key. Ledger không lưu stdout/stderr.
+* `POST /v1/customers/{id}/sites` và `PATCH /v1/customers/{id}/sites/{domain}`
+  nhận `Idempotency-Key` với cùng định dạng và dùng chung cấu hình SQLite.
+  `GET /v1/site-operations/{operationId}` trả `pending` hoặc `done`.
+  Với `503` hoặc mất phản hồi, gửi lại đúng key và tham số. API kiểm tra hiện
+  trạng, tuần tự hóa thao tác trên cấu hình của customer và xác minh mapping
+  PHP sau khi lệnh reload hoàn thành. Key đã `done` trả thành công mà không
+  chạy lại lệnh. Domain đã thuộc port app, scope thay đổi hoặc key trùng cho
+  yêu cầu khác trả `409`. API trả `503` khi ledger chưa được bật.
 * Lock theo instance: provision/remove/backup/ssh-key trùng → `409`;
   2 rollout song song → `409`; reload nginx cũng `409` khi đang chạy.
 * Fail-fast `400` trước khi queue (sai cpus/memory/port... không tạo job rác).

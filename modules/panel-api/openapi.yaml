@@ -73,6 +73,28 @@ paths:
             application/json:
               example: { detail: { error: 'unknown provision operation' } }
         '503': { description: operation ledger unavailable }
+  /site-operations/{operationId}:
+    get:
+      summary: Read a durable keyed site mutation outcome
+      parameters:
+        - { name: operationId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }
+      responses:
+        '200':
+          description: durable site operation status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, enum: [pending, done] }
+        '400': { description: invalid operation key }
+        '404':
+          description: configured ledger has no site operation for the key
+          content:
+            application/json:
+              example: { detail: { error: 'unknown site operation' } }
+        '503': { description: site operation ledger unavailable }
   /customers/{id}/sites:
     get:
       summary: List sites (wraps sandpodctl list-sites --json)
@@ -86,9 +108,11 @@ paths:
               schema: { $ref: '#/components/schemas/SiteList' }
     post:
       summary: Add PHP site (wraps sandpodctl add-site)
+      description: A keyed add requires an unused hostname. Replay the same key to complete an interrupted site mutation.
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
         - { name: dry_run, in: query, required: false, schema: { type: boolean, default: false } }
+        - { name: Idempotency-Key, in: header, required: false, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }
       requestBody:
         required: true
         content:
@@ -101,14 +125,18 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/MutationResult' }
         '400': { $ref: '#/components/responses/BadArgs' }
+        '409': { description: 'key, hostname, customer allocation, or site reservation conflict' }
         '500': { $ref: '#/components/responses/RuntimeFail' }
+        '503': { description: 'ledger, inventory, or site mutation unavailable; retry the same key' }
   /customers/{id}/sites/{domain}:
     patch:
       summary: Set PHP version (wraps sandpodctl set-php-version)
+      description: A keyed update requires an existing PHP site and preserves its document root. Replay the same key to complete an interrupted site mutation.
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
         - { name: domain, in: path, required: true, schema: { type: string } }
         - { name: dry_run, in: query, required: false, schema: { type: boolean, default: false } }
+        - { name: Idempotency-Key, in: header, required: false, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }
       requestBody:
         required: true
         content:
@@ -121,6 +149,8 @@ paths:
       responses:
         '200': { description: ok, content: { application/json: { schema: { $ref: '#/components/schemas/MutationResult' } } } }
         '400': { $ref: '#/components/responses/BadArgs' }
+        '409': { description: 'key, hostname, customer allocation, or site reservation conflict' }
+        '503': { description: 'ledger, inventory, or site mutation unavailable; retry the same key' }
     delete:
       summary: Remove site (wraps sandpodctl remove-site; ?delete_data=true appends --delete-data, query only, no body)
       parameters:
